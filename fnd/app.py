@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import csv
 import json
 import logging
@@ -11,7 +12,7 @@ import uuid
 from itertools import islice
 from pathlib import Path
 
-from flask import Flask, Response, g, jsonify, render_template, request
+from flask import Flask, Response, current_app, g, jsonify, render_template, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import __version__, audit, batch, evidence, media, provenance, security, webhooks
@@ -73,11 +74,21 @@ def create_app(
     rate_limiter = security.RateLimiter(
         settings.rate_limit_per_minute, redis_url=settings.redis_url
     )
+    webhook_dispatcher = None
+    if settings.webhook_url or settings.slack_webhook_url:
+        webhook_dispatcher = webhooks.WebhookDispatcher(
+            max_queue=settings.webhook_queue_size,
+            max_attempts=settings.webhook_max_attempts,
+            backoff=settings.webhook_retry_backoff,
+            timeout=settings.webhook_timeout,
+        )
+        atexit.register(webhook_dispatcher.close)
     app.extensions["detector"] = engine
     app.extensions["settings"] = settings
     app.extensions["audit_store"] = audit_store
     app.extensions["evidence_store"] = snapshot_store
     app.extensions["rate_limiter"] = rate_limiter
+    app.extensions["webhook_dispatcher"] = webhook_dispatcher
 
     @app.before_request
     def start_request():
@@ -542,7 +553,11 @@ def _analyse_article(
         claims=list(verdict.claims),
         evidence_snapshots=snapshots,
     )
-    webhooks.notify_verdict(settings, verdict_dict)
+    webhooks.notify_verdict(
+        settings,
+        verdict_dict,
+        dispatcher=current_app.extensions.get("webhook_dispatcher"),
+    )
     return verdict, {**verdict_dict, "provenance": record_provenance, "audit": record}
 
 
@@ -759,7 +774,11 @@ def _finish_media(
     )
     result = dict(result)
     result["audit"] = record
-    webhooks.notify_verdict(settings, fake_verdict)
+    webhooks.notify_verdict(
+        settings,
+        fake_verdict,
+        dispatcher=current_app.extensions.get("webhook_dispatcher"),
+    )
     if json_response:
         return jsonify(result), 200
     return render_template("media_result.html", result=result, version=__version__), 200
